@@ -364,7 +364,7 @@ function(iree_local_py_test)
     _RULE
     "GENERATED_IN_BINARY_DIR"
     "NAME;RESOURCE_GROUP;SRC"
-    "ARGS;DATA;DEPS;LABELS;PACKAGE_DIRS;TIMEOUT"
+    "ARGS;DATA;DEPS;ENV;LABELS;PACKAGE_DIRS;TIMEOUT"
     ${ARGN}
   )
 
@@ -408,7 +408,7 @@ function(iree_local_py_test)
     iree_python_test_add_package_dirs("${_NAME_PATH}" ${_RULE_PACKAGE_DIRS})
   endif()
   set_property(TEST ${_NAME_PATH} PROPERTY ENVIRONMENT
-    "PYTHONDONTWRITEBYTECODE=1"
+    "PYTHONDONTWRITEBYTECODE=1" ${_RULE_ENV}
   )
 
   set(_TEST_BUILD_TARGETS)
@@ -473,7 +473,7 @@ function(iree_py_test)
     _RULE
     "GENERATED_IN_BINARY_DIR"
     "MAIN;NAME;RESOURCE_GROUP"
-    "ARGS;DATA;LABELS;PACKAGE_DIRS;IMPORTS;DEPS;SRCS;TIMEOUT"
+    "ARGS;DATA;ENV;LABELS;PACKAGE_DIRS;IMPORTS;DEPS;SRCS;TIMEOUT"
     ${ARGN}
   )
   if(_RULE_MAIN)
@@ -523,6 +523,8 @@ function(iree_py_test)
       ${_RULE_DEPS}
     ARGS
       ${_RULE_ARGS}
+    ENV
+      ${_RULE_ENV}
     LABELS
       ${_RULE_LABELS}
     PACKAGE_DIRS

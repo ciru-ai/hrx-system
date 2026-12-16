@@ -36,10 +36,18 @@ loom_serve_text_prefix_disk_options_default(void) {
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#if defined(_WIN32)
+#include "loom/compat/pthread_win32.h"
+#else
 #include <pthread.h>
+#endif
 #include <sys/stat.h>
 #include <time.h>
+#if defined(_WIN32)
+#include "loom/compat/pthread_win32.h"
+#else
 #include <unistd.h>
+#endif
 
 #define LOOM_PREFIX_DISK_MAGIC "LOOMKV01"
 #define LOOM_PREFIX_DISK_MAGIC_BYTES 8u
