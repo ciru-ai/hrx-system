@@ -1544,9 +1544,11 @@ class BuildFileFunctions(
         if not self._should_emit_python_target():
             return
         self._check_no_unhandled_kwargs("iree_py_test", kwargs)
-        if env:
-            raise NotImplementedError(f"iree_py_test env: {name}")
         # CTest already inherits the invoking environment, including env_inherit.
+        # Explicit env entries are forwarded to the test's ENVIRONMENT property.
+        env_block = self._convert_string_list_block(
+            "ENV", [f"{key}={value}" for key, value in sorted((env or {}).items())]
+        )
         source_list = list(srcs or [])
         main_source = None
         if main:
@@ -1606,6 +1608,7 @@ class BuildFileFunctions(
             f"{source_block}"
             f"{args_block}"
             f"{data_block}"
+            f"{env_block}"
             f"{deps_block}"
             f"{imports_block}"
             f"{labels_block}"

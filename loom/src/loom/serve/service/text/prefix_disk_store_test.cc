@@ -6,11 +6,15 @@
 
 #include "loom/serve/service/text/prefix_disk_store.h"
 
+#if !defined(_WIN32)
 #include <dirent.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -29,6 +33,10 @@
 #include "iree/testing/temp_file.h"
 #include "loom/runtime/storage/snapshot.h"
 #include "loom/util/digest.h"
+
+#if defined(_WIN32)
+#include "loom/compat/posix_win32.h"
+#endif
 
 namespace {
 
@@ -111,6 +119,28 @@ std::vector<std::string> ListDirectoryEntries(const std::string& dir_path) {
 }
 
 void RemoveTree(const std::string& path) {
+#if defined(_WIN32)
+  const DWORD attrs = GetFileAttributesA(path.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES) return;
+  if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
+    DIR* dir = opendir(path.c_str());
+    if (dir) {
+      while (struct dirent* entry = readdir(dir)) {
+        if (strcmp(entry->d_name, ".") == 0 ||
+            strcmp(entry->d_name, "..") == 0) {
+          continue;
+        }
+        RemoveTree(path + "\\" + entry->d_name);
+      }
+      closedir(dir);
+    }
+    SetFileAttributesA(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+    RemoveDirectoryA(path.c_str());
+  } else {
+    SetFileAttributesA(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+    DeleteFileA(path.c_str());
+  }
+#else
   struct stat st {};
   if (lstat(path.c_str(), &st) != 0) return;
   if (S_ISDIR(st.st_mode)) {
@@ -130,6 +160,7 @@ void RemoveTree(const std::string& path) {
   } else {
     unlink(path.c_str());
   }
+#endif
 }
 
 class TempDir {
@@ -1282,6 +1313,7 @@ TEST(PrefixDiskStoreTest, ReadOnlyOrInvalidDirectoryFailsGracefully) {
   iree_status_ignore(status);
   EXPECT_EQ(store, nullptr);
 
+#if !defined(_WIN32)
   if (geteuid() != 0) {
     // 3. Unwritable parent directory fails cleanly on create.
     const std::string ro_parent = base.path() + "/ro_parent";
@@ -1338,8 +1370,14 @@ TEST(PrefixDiskStoreTest, ReadOnlyOrInvalidDirectoryFailsGracefully) {
     loom_serve_text_prefix_disk_store_destroy(store);
     chmod(ro_ancestor.c_str(), 0755);
   }
+#endif  // !defined(_WIN32)
 }
 
+#if defined(_WIN32)
+TEST(PrefixDiskStoreTest, UntrustedFilesystemEntriesHandledSafely) {
+  GTEST_SKIP() << "FIFO/symlink untrusted-entry semantics are POSIX-only";
+}
+#else
 TEST(PrefixDiskStoreTest, UntrustedFilesystemEntriesHandledSafely) {
   TempDir dir("prefix_disk_untrusted");
   const Digest fp = MakeDigest(9);
@@ -1454,6 +1492,7 @@ TEST(PrefixDiskStoreTest, UntrustedFilesystemEntriesHandledSafely) {
 
   loom_serve_text_prefix_disk_store_destroy(store);
 }
+#endif  // !defined(_WIN32)
 
 TEST(PrefixDiskStoreTest, EntryIdBoundariesAndWrapAroundAreSafe) {
   TempDir dir("prefix_disk_id_wrap");
@@ -1723,6 +1762,11 @@ TEST(PrefixDiskStoreTest, ZeroThresholdsInvalidArgsAndSupersedeEdgeCases) {
   loom_serve_text_prefix_disk_store_destroy(store);
 }
 
+#if defined(_WIN32)
+TEST(PrefixDiskStoreTest, TransientPermissionErrorPreservesHealthyCacheFile) {
+  GTEST_SKIP() << "POSIX permission-bit semantics are unavailable on Windows";
+}
+#else
 TEST(PrefixDiskStoreTest, TransientPermissionErrorPreservesHealthyCacheFile) {
   if (geteuid() == 0) {
     GTEST_SKIP() << "EACCES permission test requires non-root euid";
@@ -1835,6 +1879,7 @@ TEST(PrefixDiskStoreTest, TransientPermissionErrorPreservesHealthyCacheFile) {
                                                      t2.data(), &m2));
   loom_serve_text_prefix_disk_store_destroy(store);
 }
+#endif  // !defined(_WIN32)
 
 TEST(PrefixDiskStoreTest, WrapAroundSkipsBlockedDirectoryObstacle) {
   TempDir dir("prefix_disk_wrap_blocked");

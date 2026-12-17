@@ -37,7 +37,11 @@
 
 #if defined(__linux__)
 #include <dlfcn.h>
+#if defined(_WIN32)
+#include "loom/compat/pthread_win32.h"
+#else
 #include <pthread.h>
+#endif
 #include <sched.h>
 #endif
 

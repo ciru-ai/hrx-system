@@ -1320,16 +1320,9 @@ loom_cc_library(
     ],
 )
 
-_POSIX_TEST_COMPATIBILITY = select({
-    "@platforms//os:linux": [],
-    "@platforms//os:macos": [],
-    "//conditions:default": ["@platforms//:incompatible"],
-})
-
 loom_cc_test(
     name = "prefix_disk_store_test",
     srcs = ["prefix_disk_store_test.cc"],
-    target_compatible_with = _POSIX_TEST_COMPATIBILITY,
     deps = [
         ":prefix_disk_store",
         "//loom/src/loom/runtime/storage:snapshot",

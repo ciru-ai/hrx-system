@@ -31,15 +31,17 @@ loom_serve_text_prefix_disk_options_default(void) {
   return options;
 }
 
-#if !defined(IREE_PLATFORM_WINDOWS)
-
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <pthread.h>
 #include <sys/stat.h>
 #include <time.h>
+#if defined(_WIN32)
+#include "loom/compat/posix_win32.h"
+#else
+#include <dirent.h>
+#include <pthread.h>
 #include <unistd.h>
+#endif
 
 #define LOOM_PREFIX_DISK_MAGIC "LOOMKV01"
 #define LOOM_PREFIX_DISK_MAGIC_BYTES 8u
@@ -302,12 +304,21 @@ static int loom_prefix_disk_open_retry(const char* path, int flags,
   }
 }
 
+static bool loom_prefix_disk_is_path_separator(char c) {
+#if defined(_WIN32)
+  return c == '/' || c == '\\';
+#else
+  return c == '/';
+#endif
+}
+
 static iree_status_t loom_prefix_disk_alloc_path(
     iree_allocator_t allocator, const char* dir, iree_host_size_t dir_length,
     const char* leaf, char** out_path) {
   *out_path = NULL;
   const iree_host_size_t leaf_length = strlen(leaf);
-  const bool need_slash = dir_length > 0 && dir[dir_length - 1] != '/';
+  const bool need_slash =
+      dir_length > 0 && !loom_prefix_disk_is_path_separator(dir[dir_length - 1]);
   const iree_host_size_t extra = (need_slash ? 1u : 0u) + 1u;
   if (leaf_length > IREE_HOST_SIZE_MAX - extra ||
       dir_length > IREE_HOST_SIZE_MAX - leaf_length - extra) {
@@ -320,7 +331,11 @@ static iree_status_t loom_prefix_disk_alloc_path(
   memcpy(path, dir, dir_length);
   iree_host_size_t pos = dir_length;
   if (need_slash) {
+#if defined(_WIN32)
+    path[pos++] = '\\';
+#else
     path[pos++] = '/';
+#endif
   }
   memcpy(path + pos, leaf, leaf_length);
   path[pos + leaf_length] = '\0';
@@ -417,15 +432,27 @@ static iree_status_t loom_prefix_disk_mkdir_p(const char* path,
       iree_allocator_malloc(allocator, length + 1, (void**)&mutable_path));
   memcpy(mutable_path, path, length + 1);
 
-  // Strip trailing slashes (except root "/").
+  // Strip trailing slashes (except root "/" or a Windows drive root).
   size_t end = length;
-  while (end > 1 && mutable_path[end - 1] == '/') {
+  while (end > 1 &&
+         loom_prefix_disk_is_path_separator(mutable_path[end - 1])) {
+#if defined(_WIN32)
+    if (end == 3 && mutable_path[1] == ':') break;
+#endif
     mutable_path[--end] = '\0';
   }
 
   iree_status_t status = iree_ok_status();
-  for (size_t i = 1; i <= end; ++i) {
-    if (mutable_path[i] != '/' && mutable_path[i] != '\0') {
+  size_t i = 1;
+#if defined(_WIN32)
+  // Skip over a "C:" drive designator so we never mkdir("C:").
+  if (end >= 2 && mutable_path[1] == ':') {
+    i = 3;
+  }
+#endif
+  for (; i <= end; ++i) {
+    if (mutable_path[i] != '\0' &&
+        !loom_prefix_disk_is_path_separator(mutable_path[i])) {
       continue;
     }
     char saved = mutable_path[i];
@@ -447,7 +474,8 @@ static iree_status_t loom_prefix_disk_mkdir_p(const char* path,
       }
     }
     mutable_path[i] = saved;
-    while (saved == '/' && i + 1 < end && mutable_path[i + 1] == '/') {
+    while (loom_prefix_disk_is_path_separator(saved) && i + 1 < end &&
+           loom_prefix_disk_is_path_separator(mutable_path[i + 1])) {
       ++i;
     }
   }
@@ -1707,7 +1735,8 @@ iree_status_t loom_serve_text_prefix_disk_store_create(
 
   // Build <directory>/<model_fp_hex16>.
   iree_host_size_t root_len = options->directory.size;
-  while (root_len > 1 && options->directory.data[root_len - 1] == '/') {
+  while (root_len > 1 && loom_prefix_disk_is_path_separator(
+                             options->directory.data[root_len - 1])) {
     --root_len;
   }
   char fp_hex[17];
@@ -2385,200 +2414,3 @@ void loom_serve_text_prefix_disk_store_stats(
   *out_stats = store->stats;
   pthread_mutex_unlock(&store->mutex);
 }
-
-#else  // defined(IREE_PLATFORM_WINDOWS)
-
-iree_status_t loom_serve_text_prefix_disk_store_create(
-    const loom_serve_text_prefix_disk_options_t* options,
-    const uint8_t model_fingerprint[LOOM_SERVE_TEXT_PREFIX_DISK_DIGEST_BYTES],
-    loom_serve_text_prefix_disk_expected_bytes_fn_t expected_bytes_fn,
-    void* expected_bytes_ctx, iree_allocator_t host_allocator,
-    loom_serve_text_prefix_disk_store_t** out_store) {
-  (void)options;
-  (void)model_fingerprint;
-  (void)expected_bytes_fn;
-  (void)expected_bytes_ctx;
-  (void)host_allocator;
-  if (out_store) *out_store = NULL;
-  return iree_make_status(IREE_STATUS_UNAVAILABLE,
-                          "POSIX prefix disk store is unavailable on Windows");
-}
-
-void loom_serve_text_prefix_disk_store_destroy(
-    loom_serve_text_prefix_disk_store_t* store) {
-  (void)store;
-}
-
-iree_host_size_t loom_serve_text_prefix_disk_store_min_tokens(
-    const loom_serve_text_prefix_disk_store_t* store) {
-  (void)store;
-  return 0;
-}
-
-iree_host_size_t loom_serve_text_prefix_disk_store_min_delta_tokens(
-    const loom_serve_text_prefix_disk_store_t* store) {
-  (void)store;
-  return 0;
-}
-
-bool loom_serve_text_prefix_disk_store_find(
-    loom_serve_text_prefix_disk_store_t* store,
-    iree_host_size_t media_digest_count, const uint8_t* media_digests,
-    iree_host_size_t token_count, const int32_t* tokens,
-    loom_serve_text_prefix_disk_match_t* out_match) {
-  (void)store;
-  (void)media_digest_count;
-  (void)media_digests;
-  (void)token_count;
-  (void)tokens;
-  if (out_match) memset(out_match, 0, sizeof(*out_match));
-  return false;
-}
-
-void loom_serve_text_prefix_disk_store_record_miss(
-    loom_serve_text_prefix_disk_store_t* store) {
-  (void)store;
-}
-
-void loom_serve_text_prefix_disk_store_record_write_dropped(
-    loom_serve_text_prefix_disk_store_t* store) {
-  (void)store;
-}
-
-bool loom_serve_text_prefix_disk_store_plan_write_pinned(
-    loom_serve_text_prefix_disk_store_t* store,
-    iree_host_size_t media_digest_count, const uint8_t* media_digests,
-    iree_host_size_t token_count, const int32_t* tokens, bool tail, bool pinned,
-    uint64_t* out_supersede_id, bool* out_dropped,
-    bool* out_already_persisted) {
-  (void)store;
-  (void)media_digest_count;
-  (void)media_digests;
-  (void)token_count;
-  (void)tokens;
-  (void)tail;
-  (void)pinned;
-  if (out_supersede_id) {
-    *out_supersede_id = 0;
-  }
-  if (out_dropped) {
-    *out_dropped = false;
-  }
-  if (out_already_persisted) {
-    *out_already_persisted = false;
-  }
-  return false;
-}
-
-bool loom_serve_text_prefix_disk_store_plan_write(
-    loom_serve_text_prefix_disk_store_t* store,
-    iree_host_size_t media_digest_count, const uint8_t* media_digests,
-    iree_host_size_t token_count, const int32_t* tokens, bool tail,
-    uint64_t* out_supersede_id, bool* out_dropped) {
-  return loom_serve_text_prefix_disk_store_plan_write_pinned(
-      store, media_digest_count, media_digests, token_count, tokens, tail,
-      /*pinned=*/false, out_supersede_id, out_dropped, NULL);
-}
-
-bool loom_serve_text_prefix_disk_store_should_persist(
-    loom_serve_text_prefix_disk_store_t* store,
-    iree_host_size_t media_digest_count, const uint8_t* media_digests,
-    iree_host_size_t token_count, const int32_t* tokens, bool tail,
-    uint64_t* out_supersede_id) {
-  (void)store;
-  (void)media_digest_count;
-  (void)media_digests;
-  (void)token_count;
-  (void)tokens;
-  (void)tail;
-  if (out_supersede_id) *out_supersede_id = 0;
-  return false;
-}
-
-bool loom_serve_text_prefix_disk_store_enqueue_write_pinned(
-    loom_serve_text_prefix_disk_store_t* store, uint32_t position,
-    uint32_t source_position, bool tail, bool pinned, uint64_t supersede_id,
-    iree_host_size_t media_digest_count, const uint8_t* media_digests,
-    const int32_t* tokens, loom_runtime_snapshot_t* snapshot) {
-  (void)store;
-  (void)position;
-  (void)source_position;
-  (void)tail;
-  (void)pinned;
-  (void)supersede_id;
-  (void)media_digest_count;
-  (void)media_digests;
-  (void)tokens;
-  (void)snapshot;
-  return false;
-}
-
-bool loom_serve_text_prefix_disk_store_enqueue_write(
-    loom_serve_text_prefix_disk_store_t* store, uint32_t position,
-    uint32_t source_position, bool tail, uint64_t supersede_id,
-    iree_host_size_t media_digest_count, const uint8_t* media_digests,
-    const int32_t* tokens, loom_runtime_snapshot_t* snapshot) {
-  return loom_serve_text_prefix_disk_store_enqueue_write_pinned(
-      store, position, source_position, tail, /*pinned=*/false, supersede_id,
-      media_digest_count, media_digests, tokens, snapshot);
-}
-
-iree_status_t loom_serve_text_prefix_disk_store_enqueue_read(
-    loom_serve_text_prefix_disk_store_t* store, uint64_t entry_id,
-    loom_serve_text_prefix_disk_wake_fn_t wake_fn, void* wake_ctx,
-    loom_serve_text_prefix_disk_read_t** out_read) {
-  (void)store;
-  (void)entry_id;
-  (void)wake_fn;
-  (void)wake_ctx;
-  if (out_read) *out_read = NULL;
-  return iree_make_status(IREE_STATUS_UNAVAILABLE,
-                          "POSIX prefix disk store is unavailable on Windows");
-}
-
-bool loom_serve_text_prefix_disk_read_is_complete(
-    const loom_serve_text_prefix_disk_read_t* read) {
-  (void)read;
-  return false;
-}
-
-iree_status_t loom_serve_text_prefix_disk_read_take_snapshot_pinned(
-    loom_serve_text_prefix_disk_read_t* read,
-    loom_runtime_snapshot_t** out_snapshot, uint32_t* out_position,
-    uint32_t* out_source_position, bool* out_tail, bool* out_pinned) {
-  (void)read;
-  if (out_snapshot) *out_snapshot = NULL;
-  if (out_position) *out_position = 0;
-  if (out_source_position) *out_source_position = 0;
-  if (out_tail) *out_tail = false;
-  if (out_pinned) *out_pinned = false;
-  return iree_make_status(IREE_STATUS_UNAVAILABLE,
-                          "POSIX prefix disk store is unavailable on Windows");
-}
-
-iree_status_t loom_serve_text_prefix_disk_read_take_snapshot(
-    loom_serve_text_prefix_disk_read_t* read,
-    loom_runtime_snapshot_t** out_snapshot, uint32_t* out_position,
-    uint32_t* out_source_position, bool* out_tail) {
-  return loom_serve_text_prefix_disk_read_take_snapshot_pinned(
-      read, out_snapshot, out_position, out_source_position, out_tail, NULL);
-}
-
-void loom_serve_text_prefix_disk_read_cancel_and_release(
-    loom_serve_text_prefix_disk_read_t* read) {
-  (void)read;
-}
-
-void loom_serve_text_prefix_disk_store_flush_for_test(
-    loom_serve_text_prefix_disk_store_t* store) {
-  (void)store;
-}
-
-void loom_serve_text_prefix_disk_store_stats(
-    loom_serve_text_prefix_disk_store_t* store,
-    loom_serve_text_prefix_disk_stats_t* out_stats) {
-  (void)store;
-  if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
-}
-
-#endif  // !defined(IREE_PLATFORM_WINDOWS)

@@ -59,6 +59,10 @@
 #include "loomc/source.h"
 #include "loomc/task.h"
 
+#if defined(IREE_PLATFORM_WINDOWS)
+#include "loom/compat/posix_win32.h"
+#endif
+
 static loom_serve_registration_parameters_t
 loom_serve_registration_prepared_parameters(
     loom_runtime_residency_snapshot_t parameters) {
@@ -1352,7 +1356,6 @@ static iree_status_t loom_fp_update_source_file(
   return iree_ok_status();
 }
 
-#if !defined(IREE_PLATFORM_WINDOWS)
 static int loom_fp_open_nonblock(const char* path) {
   int fd = -1;
   do {
@@ -1361,6 +1364,7 @@ static int loom_fp_open_nonblock(const char* path) {
   return fd;
 }
 
+#if !defined(IREE_PLATFORM_WINDOWS)
 static int loom_fp_openat_nonblock(int dir_fd, const char* name) {
   int fd = -1;
   do {
@@ -1368,6 +1372,7 @@ static int loom_fp_openat_nonblock(int dir_fd, const char* name) {
   } while (fd < 0 && errno == EINTR);
   return fd;
 }
+#endif  // !IREE_PLATFORM_WINDOWS
 
 static iree_status_t loom_fp_pread_all(int fd, uint64_t offset, void* buffer,
                                        iree_host_size_t length) {
@@ -1521,6 +1526,28 @@ static iree_status_t loom_fp_join_rel_path(iree_string_view_t prefix,
   return iree_ok_status();
 }
 
+static void loom_fp_hash_dir_file_list(loom_sha256_state_t* hash,
+                                       loom_fp_dir_file_list_t* list) {
+  if (list->count > 1) {
+    qsort(list->entries, list->count, sizeof(*list->entries),
+          loom_fp_compare_dir_files);
+  }
+  loom_fp_update_u64(hash, 4);
+  loom_fp_update_u64(hash, (uint64_t)list->count);
+  for (iree_host_size_t i = 0; i < list->count; ++i) {
+    const loom_fp_dir_file_t* entry = &list->entries[i];
+    loom_fp_update_sv(hash, iree_make_cstring_view(entry->rel_path));
+    loom_fp_update_u64(hash, entry->file_size);
+    loom_sha256_update(
+        hash, iree_make_const_byte_span(entry->head_digest.bytes,
+                                        sizeof(entry->head_digest)));
+    loom_sha256_update(
+        hash, iree_make_const_byte_span(entry->tail_digest.bytes,
+                                        sizeof(entry->tail_digest)));
+  }
+}
+
+#if !defined(IREE_PLATFORM_WINDOWS)
 // Consumes |dir_fd| in all outcomes.
 static iree_status_t loom_fp_collect_dir_files(
     int dir_fd, iree_string_view_t rel_prefix, uint32_t depth,
@@ -1627,23 +1654,7 @@ static iree_status_t loom_fp_hash_dir_fd(loom_sha256_state_t* hash, int dir_fd,
   iree_status_t status = loom_fp_collect_dir_files(
       dir_fd, iree_string_view_empty(), 0, &list, host_allocator);
   if (iree_status_is_ok(status)) {
-    if (list.count > 1) {
-      qsort(list.entries, list.count, sizeof(*list.entries),
-            loom_fp_compare_dir_files);
-    }
-    loom_fp_update_u64(hash, 4);
-    loom_fp_update_u64(hash, (uint64_t)list.count);
-    for (iree_host_size_t i = 0; i < list.count; ++i) {
-      const loom_fp_dir_file_t* entry = &list.entries[i];
-      loom_fp_update_sv(hash, iree_make_cstring_view(entry->rel_path));
-      loom_fp_update_u64(hash, entry->file_size);
-      loom_sha256_update(
-          hash, iree_make_const_byte_span(entry->head_digest.bytes,
-                                          sizeof(entry->head_digest)));
-      loom_sha256_update(
-          hash, iree_make_const_byte_span(entry->tail_digest.bytes,
-                                          sizeof(entry->tail_digest)));
-    }
+    loom_fp_hash_dir_file_list(hash, &list);
   }
   loom_fp_dir_file_list_deinitialize(&list, host_allocator);
   return status;
@@ -1722,21 +1733,212 @@ static iree_status_t loom_fp_update_fs_path(
   return status;
 }
 #else
+static iree_status_t loom_fp_collect_dir_path(
+    const char* dir_path, iree_string_view_t rel_prefix, uint32_t depth,
+    loom_fp_dir_file_list_t* list, iree_allocator_t host_allocator) {
+  if (depth > LOOM_SERVE_MODEL_FP_MAX_DIR_DEPTH) {
+    return iree_make_status(
+        IREE_STATUS_RESOURCE_EXHAUSTED,
+        "directory traversal exceeded maximum nesting depth for fingerprint");
+  }
+  DIR* dir = opendir(dir_path);
+  if (!dir) {
+    const int saved_errno = errno;
+    return iree_make_status(
+        iree_status_code_from_errno(saved_errno),
+        "failed to open directory stream for model fingerprint");
+  }
+  iree_status_t status = iree_ok_status();
+  struct dirent* entry = NULL;
+  while (iree_status_is_ok(status) && (entry = readdir(dir)) != NULL) {
+    if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+      continue;
+    }
+    char* child_path = NULL;
+    status = loom_fp_join_rel_path(iree_make_cstring_view(dir_path),
+                                   entry->d_name, host_allocator, &child_path);
+    if (!iree_status_is_ok(status)) {
+      break;
+    }
+    struct stat child_st;
+    memset(&child_st, 0, sizeof(child_st));
+    if (stat(child_path, &child_st) != 0) {
+      const int saved_errno = errno;
+      iree_allocator_free(host_allocator, child_path);
+      status = iree_make_status(
+          iree_status_code_from_errno(saved_errno),
+          "failed to stat directory entry '%s' for model fingerprint",
+          entry->d_name);
+      break;
+    }
+    char* child_rel = NULL;
+    status = loom_fp_join_rel_path(rel_prefix, entry->d_name, host_allocator,
+                                   &child_rel);
+    if (!iree_status_is_ok(status)) {
+      iree_allocator_free(host_allocator, child_path);
+      break;
+    }
+    if (S_ISREG(child_st.st_mode) && child_st.st_size >= 0) {
+      const uint64_t file_size = (uint64_t)child_st.st_size;
+      int child_fd = loom_fp_open_nonblock(child_path);
+      iree_allocator_free(host_allocator, child_path);
+      if (child_fd < 0) {
+        const int saved_errno = errno;
+        iree_allocator_free(host_allocator, child_rel);
+        status = iree_make_status(
+            iree_status_code_from_errno(saved_errno),
+            "failed to open directory entry '%s' for model fingerprint",
+            entry->d_name);
+        break;
+      }
+      loom_sha256_t head_digest = {{0}};
+      loom_sha256_t tail_digest = {{0}};
+      status = loom_fp_hash_regular_fd(child_fd, file_size, &head_digest,
+                                       &tail_digest, host_allocator);
+      close(child_fd);
+      if (iree_status_is_ok(status)) {
+        status = loom_fp_dir_file_list_push(list, child_rel, file_size,
+                                            &head_digest, &tail_digest,
+                                            host_allocator);
+      }
+      if (!iree_status_is_ok(status)) {
+        iree_allocator_free(host_allocator, child_rel);
+        break;
+      }
+    } else if (S_ISDIR(child_st.st_mode)) {
+      status = loom_fp_collect_dir_path(
+          child_path, iree_make_cstring_view(child_rel), depth + 1, list,
+          host_allocator);
+      iree_allocator_free(host_allocator, child_path);
+      iree_allocator_free(host_allocator, child_rel);
+      if (!iree_status_is_ok(status)) {
+        break;
+      }
+    } else {
+      iree_allocator_free(host_allocator, child_path);
+      iree_allocator_free(host_allocator, child_rel);
+      status = iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "directory entry '%s' is neither a regular file nor a directory",
+          entry->d_name);
+      break;
+    }
+  }
+  closedir(dir);
+  return status;
+}
+
+static iree_status_t loom_fp_hash_dir_path(loom_sha256_state_t* hash,
+                                           const char* dir_path,
+                                           iree_allocator_t host_allocator) {
+  loom_fp_dir_file_list_t list;
+  memset(&list, 0, sizeof(list));
+  iree_status_t status = loom_fp_collect_dir_path(
+      dir_path, iree_string_view_empty(), 0, &list, host_allocator);
+  if (iree_status_is_ok(status)) {
+    loom_fp_hash_dir_file_list(hash, &list);
+  }
+  loom_fp_dir_file_list_deinitialize(&list, host_allocator);
+  return status;
+}
+
 static iree_status_t loom_fp_update_fs_path(
     loom_sha256_state_t* hash, iree_string_view_t base_directory,
     iree_string_view_t locator, bool allow_directory, bool optional_missing,
     iree_allocator_t host_allocator) {
-  (void)hash;
-  (void)base_directory;
-  (void)locator;
-  (void)allow_directory;
-  (void)optional_missing;
-  (void)host_allocator;
-  return iree_make_status(
-      IREE_STATUS_UNIMPLEMENTED,
-      "persistent prefix disk cache fingerprinting requires POSIX");
+  if (iree_string_view_is_empty(locator)) {
+    loom_fp_update_u64(hash, 0);
+    return iree_ok_status();
+  }
+  char* resolved = NULL;
+  IREE_RETURN_IF_ERROR(loom_runtime_path_resolve(base_directory, locator,
+                                                 host_allocator, &resolved));
+  struct stat st;
+  memset(&st, 0, sizeof(st));
+  if (stat(resolved, &st) != 0) {
+    const int saved_errno = errno;
+    if (optional_missing && saved_errno == ENOENT) {
+      iree_allocator_free(host_allocator, resolved);
+      loom_fp_update_u64(hash, 2);
+      return iree_ok_status();
+    }
+    iree_status_t status = iree_make_status(
+        iree_status_code_from_errno(saved_errno),
+        "failed to open path '%s' for model fingerprint", resolved);
+    iree_allocator_free(host_allocator, resolved);
+    return status;
+  }
+  if (S_ISREG(st.st_mode) && st.st_size >= 0) {
+    int fd = loom_fp_open_nonblock(resolved);
+    if (fd < 0) {
+      const int saved_errno = errno;
+      iree_status_t status = iree_make_status(
+          iree_status_code_from_errno(saved_errno),
+          "failed to open path '%s' for model fingerprint", resolved);
+      iree_allocator_free(host_allocator, resolved);
+      return status;
+    }
+    struct stat st_fd;
+    memset(&st_fd, 0, sizeof(st_fd));
+    if (fstat(fd, &st_fd) != 0) {
+      const int saved_errno = errno;
+      close(fd);
+      iree_status_t status = iree_make_status(
+          iree_status_code_from_errno(saved_errno),
+          "failed to stat path '%s' for model fingerprint", resolved);
+      iree_allocator_free(host_allocator, resolved);
+      return status;
+    }
+    if (!S_ISREG(st_fd.st_mode) || st_fd.st_size < 0) {
+      close(fd);
+      iree_status_t status = iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          allow_directory
+              ? "path '%s' is neither a regular file nor a directory"
+              : "parameter path '%s' is not a regular file",
+          resolved);
+      iree_allocator_free(host_allocator, resolved);
+      return status;
+    }
+    const uint64_t file_size = (uint64_t)st_fd.st_size;
+    loom_sha256_t head_digest = {{0}};
+    loom_sha256_t tail_digest = {{0}};
+    iree_status_t status = loom_fp_hash_regular_fd(
+        fd, file_size, &head_digest, &tail_digest, host_allocator);
+    close(fd);
+    if (iree_status_is_ok(status)) {
+      iree_string_view_t dirname = iree_string_view_empty();
+      iree_string_view_t basename = iree_string_view_empty();
+      iree_file_path_split(iree_make_cstring_view(resolved), &dirname,
+                           &basename);
+      loom_fp_update_u64(hash, 1);
+      loom_fp_update_sv(hash, basename);
+      loom_fp_update_u64(hash, file_size);
+      loom_sha256_update(hash, iree_make_const_byte_span(head_digest.bytes,
+                                                         sizeof(head_digest)));
+      loom_sha256_update(hash, iree_make_const_byte_span(tail_digest.bytes,
+                                                         sizeof(tail_digest)));
+    }
+    iree_allocator_free(host_allocator, resolved);
+    return status;
+  }
+  if (S_ISDIR(st.st_mode) && allow_directory) {
+    iree_status_t status =
+        loom_fp_hash_dir_path(hash, resolved, host_allocator);
+    iree_allocator_free(host_allocator, resolved);
+    return status;
+  }
+  iree_status_t status = iree_make_status(
+      IREE_STATUS_INVALID_ARGUMENT,
+      allow_directory
+          ? "path '%s' is neither a regular file nor a directory"
+          : "parameter path '%s' is not a regular file",
+      resolved);
+  iree_allocator_free(host_allocator, resolved);
+  return status;
 }
 #endif  // !IREE_PLATFORM_WINDOWS
+
 
 static iree_status_t loom_fp_normalize_package_prefix(
     const loom_runtime_sources_t* sources, iree_string_view_t locator,
