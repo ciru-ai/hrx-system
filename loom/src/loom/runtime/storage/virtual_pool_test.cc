@@ -4,6 +4,7 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+#include "iree/async/notification.h"
 #include "loom/runtime/storage/memory_test_fixture.h"
 
 namespace {
@@ -716,6 +717,95 @@ TEST_F(VirtualPoolTest, VirtualBackingTrimWaitsForActualHistoryCompletion) {
   IREE_ASSERT_OK(loom_runtime_workspace_trim(virtual_workspace, &retained));
   EXPECT_FALSE(loom_runtime_virtual_pool_is_reclaiming(virtual_pool));
   EXPECT_EQ(wakes.load(), 0u);
+}
+
+// The physical budget can refuse an accepted queue allocation. The queue then
+// waits on its pool's capacity notification instead of failing. Pages that
+// return to a retained parent are capacity as well: the queue must retry once
+// they return, without another reservation release or native slab return.
+TEST_F(VirtualPoolTest, RefusedQueueAllocationRetriesWhenPagesReturn) {
+  ASSERT_NO_FATAL_FAILURE(UseDeferredBacking());
+  ASSERT_NO_FATAL_FAILURE(CreateVirtualPool(/*with_workspace=*/true));
+  auto* source = loom_runtime_virtual_pool_handle(virtual_pool);
+  IREE_ASSERT_OK(loom_runtime_virtual_buffer_allocate(
+      pool, loom_runtime_pool_weight_geometry(storage_owner), 3 * kSlabSize,
+      256, &statistics[0], &first));
+  IREE_ASSERT_OK(loom_runtime_virtual_buffer_commit(first, 0, 3 * kSlabSize));
+  const uint64_t retained = loom_runtime_memory_pool_retained_bytes(pool);
+  ASSERT_EQ(retained, 3 * kSlabSize);
+
+  // Drives this test's physical owner, as the serving scheduler would on each
+  // turn, until the queue completes |value| or |timeout| passes.
+  const auto advance_until = [&](iree_hal_semaphore_t* semaphore,
+                                 uint64_t value, iree_duration_t timeout) {
+    const iree_time_t deadline = iree_time_now() + timeout;
+    while (iree_time_now() < deadline) {
+      IREE_EXPECT_OK(loom_runtime_virtual_pool_advance(virtual_pool));
+      iree_status_t status =
+          iree_hal_semaphore_wait(semaphore, value, iree_make_timeout_ms(10),
+                                  IREE_ASYNC_WAIT_FLAG_NONE);
+      if (iree_status_is_ok(status)) {
+        return true;
+      }
+      IREE_EXPECT_STATUS_IS(IREE_STATUS_DEADLINE_EXCEEDED, status);
+    }
+    return false;
+  };
+
+  // Independent state owns every slab of the budget.
+  const auto request =
+      iree_hal_make_pool_reservation_request(kSlabSize / 2, 256);
+  IREE_ASSERT_OK(
+      loom_runtime_execution_alloca(execution, 1, &request, &workspace));
+  const auto frontier = loom_runtime_execution_frontier(execution);
+  bool completed = false;
+  // On any early exit, return the budget and deliver the wake so the stranded
+  // queue retires before teardown waits on its frontier.
+  const auto release_queue = [&](bool* retired) {
+    if (!*retired) {
+      IREE_EXPECT_OK(Trim(first));
+      iree_async_notification_signal(iree_hal_pool_notification(source), 1);
+      EXPECT_TRUE(advance_until(frontier.semaphores[0], frontier.values[0],
+                                iree_make_duration_ms(30000)));
+    }
+  };
+  std::unique_ptr<bool, decltype(release_queue)> queue_owner(&completed,
+                                                             release_queue);
+
+  // Owner turns refuse the acquisition and the retry the queue makes after
+  // preparing its capacity wait. Unchanged pressure schedules no other attempt.
+  iree_hal_pool_stats_t refused = {};
+  const iree_time_t deadline = iree_time_now() + iree_make_duration_ms(30000);
+  while (refused.over_budget_count < 2 && iree_time_now() < deadline) {
+    IREE_ASSERT_OK(loom_runtime_virtual_pool_advance(virtual_pool));
+    std::this_thread::yield();
+    iree_hal_pool_query_stats(source, &refused);
+  }
+  ASSERT_GE(refused.over_budget_count, 2u);
+  ASSERT_FALSE(advance_until(frontier.semaphores[0], frontier.values[0],
+                             iree_make_duration_ms(100)));
+  iree_hal_pool_stats_t waiting;
+  iree_hal_pool_query_stats(source, &waiting);
+  EXPECT_EQ(waiting.over_budget_count, refused.over_budget_count);
+  EXPECT_FALSE(loom_runtime_virtual_pool_is_pending(virtual_pool));
+
+  // One slab of pages returns to a parent that stays retained. The budget now
+  // fits the workspace without another native slab.
+  IREE_ASSERT_OK(Trim(first, 0, kSlabSize));
+  EXPECT_EQ(loom_runtime_memory_pool_retained_bytes(pool), retained);
+  completed = advance_until(frontier.semaphores[0], frontier.values[0],
+                            iree_make_duration_ms(30000));
+  ASSERT_TRUE(completed) << "a refused queue allocation was not retried after "
+                            "physical capacity returned";
+  ASSERT_NO_FATAL_FAILURE(RoundTrip(workspace, 0, 0x0badcafe));
+  EXPECT_EQ(loom_runtime_memory_pool_retained_bytes(pool), retained);
+
+  uint64_t completion = 0;
+  IREE_ASSERT_OK(
+      loom_runtime_execution_dealloca(execution, workspace, &completion));
+  iree_hal_buffer_release(workspace);
+  workspace = nullptr;
+  IREE_ASSERT_OK(loom_runtime_execution_drain(execution));
 }
 
 }  // namespace
