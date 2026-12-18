@@ -81,6 +81,7 @@ void loom_runtime_virtual_pool_set_observer(
     loom_runtime_virtual_pool_t* pool, loom_runtime_wake_callback_t observer);
 
 // Advances accepted cold allocations and physical trims without waiting.
+// Queues refused by the physical budget retry once pages or slabs return.
 // Allocation errors complete their original HAL requests. An unowned trim
 // failure propagates here and preserves the range until outer teardown.
 iree_status_t loom_runtime_virtual_pool_advance(

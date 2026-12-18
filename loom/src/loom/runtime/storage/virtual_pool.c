@@ -137,6 +137,17 @@ struct loom_runtime_virtual_pool_t {
   loom_runtime_virtual_pool_acquire_t* first;
   // Tail insertion link, avoiding a scan on off-owner cold submission.
   loom_runtime_virtual_pool_acquire_t** tail;
+  // Owner-only physical ledger at the oldest refusal not yet followed by a
+  // capacity wake. A refused queue waits on the sources' notification, which
+  // only reservation releases and native slab returns signal.
+  struct {
+    // Whether a refused queue may still be waiting for capacity.
+    bool pending;
+    // Monotonic pool-wide page returns at the refusal.
+    uint64_t released_bytes;
+    // Native slabs charged to the budget at the refusal.
+    uint64_t retained_bytes;
+  } refusal;
   // Owner-side trim failure, retained through outer cleanup.
   iree_status_t failure;
 };
@@ -775,6 +786,41 @@ static void loom_runtime_virtual_pool_finish_acquire(
   completion.fn(completion.user_data, status, result);
 }
 
+// Records the physical ledger behind a refused queue acquisition. The queue
+// waits on its sources' notification; only a later return can wake it.
+static void loom_runtime_virtual_pool_note_refusal(
+    loom_runtime_virtual_pool_t* pool) {
+  if (pool->refusal.pending) {
+    return;
+  }
+  pool->refusal.pending = true;
+  pool->refusal.released_bytes =
+      loom_runtime_memory_pool_snapshot(pool->memory_pool).released_bytes;
+  pool->refusal.retained_bytes =
+      loom_runtime_memory_pool_retained_bytes(pool->memory_pool);
+}
+
+// Pages returned to a retained parent are capacity, but neither reservation
+// releases nor native slab returns announce them. Wake refused queues once
+// either ledger shows a return; a retry that still cannot fit is refused and
+// recorded again, so unchanged pressure never schedules another attempt.
+static void loom_runtime_virtual_pool_wake_refused(
+    loom_runtime_virtual_pool_t* pool) {
+  if (!pool->refusal.pending) {
+    return;
+  }
+  const loom_runtime_storage_statistics_t statistics =
+      loom_runtime_memory_pool_statistics(pool->memory_pool);
+  if (statistics.released_bytes == pool->refusal.released_bytes &&
+      loom_runtime_memory_pool_retained_bytes(pool->memory_pool) >=
+          pool->refusal.retained_bytes) {
+    return;
+  }
+  pool->refusal.pending = false;
+  // Every source shares the prepared source's notification.
+  iree_async_notification_signal(pool->source->base.notification, 1);
+}
+
 // Cold transactions publish as a whole. A returned capacity outcome rolls
 // back the selected prefix; no caller receives partially reserved storage.
 static void loom_runtime_virtual_pool_advance_acquisitions(
@@ -855,6 +901,9 @@ static void loom_runtime_virtual_pool_advance_acquisitions(
         status, loom_runtime_memory_operation_query_status(acquire->operation));
     loom_runtime_memory_operation_free(acquire->operation);
     acquire->operation = NULL;
+    if (iree_status_is_ok(status) && !admitted) {
+      loom_runtime_virtual_pool_note_refusal(pool);
+    }
     loom_runtime_virtual_pool_finish_acquire(pool, acquire, status, admitted);
     iree_slim_mutex_lock(&pool->mutex);
     acquire = pool->first;
@@ -977,6 +1026,7 @@ iree_status_t loom_runtime_virtual_pool_advance(
     loom_runtime_virtual_pool_advance_trim(source);
   }
   loom_runtime_virtual_pool_advance_acquisitions(pool);
+  loom_runtime_virtual_pool_wake_refused(pool);
   iree_slim_mutex_lock(&pool->mutex);
   for (loom_runtime_virtual_pool_source_t* source = pool->source; source;
        source = source->next) {
